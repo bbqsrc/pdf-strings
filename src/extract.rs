@@ -19,19 +19,13 @@ use crate::utils::get_inherited;
 /// `Auto` is equivalent to `Off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OcrPolicy {
-    /// Never run OCR.
+    /// Never run OCR. Default on non-macOS platforms.
+    #[cfg_attr(not(target_os = "macos"), default)]
     Off,
     /// Run OCR only on pages whose content-stream extraction yielded no
     /// spans (scanned/image-only pages). Default on macOS.
     #[cfg_attr(target_os = "macos", default)]
     Auto,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl Default for OcrPolicy {
-    fn default() -> Self {
-        OcrPolicy::Off
-    }
 }
 
 fn extract_structured_from_doc(doc: &Document) -> Result<TextOutput, OutputError> {
