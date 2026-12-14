@@ -102,6 +102,29 @@ Files are named by page number, zero-padded to at least four digits
 (`0001.txt`, `0002.txt`, …), and use the selected `--format`. Every page gets
 a file; pages without text produce an empty one.
 
+## First-page rendering
+
+Enable the optional `render` feature to generate one image for a classifier.
+Hayro renders the first PDF page on white with its rotation and aspect ratio
+preserved. Rendering and encoding run in Rust without external commands or OCR.
+
+```sh
+cargo install --locked --path cli --features render
+pdf-strings --render invoice.pdf > page.img
+```
+
+The CLI writes binary PNG or JPEG to stdout. Check the image signature to
+choose a file extension. In Rust, use `pdf_strings::render_first_page(pdf_bytes)?`
+or `render_first_page_with_password(pdf_bytes, password)?`. The returned
+`RenderedPage` includes `bytes`, `mime_type`, `width` and `height`.
+
+The long edge is 1600 pixels unless that would exceed 2,000,000 pixels.
+In that case the renderer targets 1,995,000 pixels before rounding, in one
+pass. If the PNG exceeds 4 MiB, the encoder tries JPEG at quality 92 and
+returns an error if that still exceeds 4 MiB. These limits apply to the
+encoded output and page dimensions. Processing complex PDFs can use more
+memory, so set worker resource limits for untrusted input.
+
 ## Acknowledgements
 
 This is a fork of [pdf-extract](https://github.com/jrmuizel/pdf-extract). Thanks for laying the groundwork, PDFs are ... something else.

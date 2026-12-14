@@ -13,6 +13,8 @@ mod ocr;
 mod output;
 mod processor;
 mod ps;
+#[cfg(feature = "render")]
+mod render;
 mod type3_bitmap;
 mod type3_matcher;
 mod types;
@@ -20,6 +22,9 @@ mod utils;
 
 // Re-export error type
 pub use error::OutputError;
+
+#[cfg(feature = "render")]
+pub use render::{RenderedPage, render_first_page, render_first_page_with_password};
 
 // Re-export extraction API
 pub use extract::{

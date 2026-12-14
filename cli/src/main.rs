@@ -49,6 +49,11 @@ struct Args {
     #[arg(short, long)]
     password: Option<String>,
 
+    /// Write page one as binary PNG or JPEG to stdout (PDF only, up to 4 MiB).
+    #[cfg(feature = "render")]
+    #[arg(long, conflicts_with_all = ["format", "split_pages", "ocr", "lang", "deskew", "dump_images"])]
+    render: bool,
+
     /// Output format
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Plain)]
     format: OutputFormat,
@@ -127,6 +132,20 @@ fn write_pages(
     Ok(())
 }
 
+#[cfg(feature = "render")]
+#[forbid(unsafe_code)]
+fn render_first_page(args: &Args) -> Result<(), pdf_strings::OutputError> {
+    use std::io::Write;
+    let page = pdf_strings::render_first_page_with_password(
+        std::fs::read(&args.file)?,
+        args.password.as_deref().unwrap_or_default(),
+    )?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&page.bytes)?;
+    stdout.flush()?;
+    Ok(())
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -136,6 +155,19 @@ fn main() {
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("ps"))
         .unwrap_or(false);
+
+    #[cfg(feature = "render")]
+    if args.render {
+        if is_ps {
+            eprintln!("--render requires a PDF file");
+            std::process::exit(2);
+        }
+        if let Err(e) = render_first_page(&args) {
+            eprintln!("Error rendering {:?}: {}", args.file, e);
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // Dispatch: .ps → PostScript path (password ignored),
     //          everything else → PDF path (honours password).

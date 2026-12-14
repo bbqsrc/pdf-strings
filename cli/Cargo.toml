@@ -11,6 +11,9 @@ license = "MIT"
 name = "pdf-strings"
 path = "src/main.rs"
 
+[features]
+render = ["pdf-strings/render"]
+
 [dependencies]
 pdf-strings = { path = ".." }
 clap = { version = "4", features = ["derive"] }
