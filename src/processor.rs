@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::marker::PhantomData;
 use std::rc::Rc;
 
 use euclid::Transform2D;
@@ -10,7 +9,7 @@ use tracing::{debug, warn};
 use crate::error::OutputError;
 use crate::fonts::{PdfFont, make_font};
 use crate::output::BoundingBoxOutput;
-use crate::types::{MediaBox, Transform};
+use crate::types::Transform;
 use crate::utils::*;
 
 #[derive(Clone)]
@@ -36,14 +35,17 @@ pub(crate) struct GraphicsState<'a> {
 fn show_text(
     gs: &mut GraphicsState,
     s: &[u8],
-    _tlm: &Transform,
-    _flip_ctm: &Transform,
     output: &mut BoundingBoxOutput,
 ) -> Result<(), OutputError> {
     let ts = &mut gs.ts;
-    let font = ts.font.as_ref().unwrap();
-    debug!("{:?}", font.decode(s));
-    debug!("{:?}", font.decode(s).as_bytes());
+    let font = ts
+        .font
+        .as_ref()
+        .ok_or_else(|| OutputError::Other("Text shown without a font".into()))?;
+    let replace = output.has_actual_text();
+    if !replace {
+        debug!("{:?}", font.decode(s));
+    }
     debug!("{:?}", s);
     output.begin_word()?;
 
@@ -65,23 +67,27 @@ fn show_text(
             spacing += ts.word_spacing
         }
 
+        // ActualText overrides the encoding, but the original character codes
+        // still determine advance, word spacing, and the replacement's extent.
+        let decoded = if replace {
+            String::new()
+        } else {
+            font.decode_char(c)
+        };
         output.output_character(
             &trm,
             w0,
             spacing,
             font.get_font_name(),
             ts.font_size,
-            &font.decode_char(c),
+            &decoded,
         )?;
-        let tj = 0.;
-        let ty = 0.;
-        let tx = ts.horizontal_scaling * ((w0 - tj / 1000.) * ts.font_size + spacing);
+        let tx = ts.horizontal_scaling * (w0 * ts.font_size + spacing);
         debug!(
             "horizontal {} adjust {} {} {} {}",
             ts.horizontal_scaling, tx, w0, ts.font_size, spacing
         );
-        ts.tm = Transform2D::translation(tx, ty).then(&ts.tm);
-        let _trm = gs.ctm.then(&ts.tm);
+        ts.tm = Transform2D::translation(tx, 0.).then(&ts.tm);
     }
     output.end_word()?;
     Ok(())
@@ -121,25 +127,91 @@ fn apply_state(doc: &Document, gs: &mut GraphicsState, state: &Dictionary) {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Processor<'a> {
-    _none: PhantomData<&'a ()>,
+fn actual_text(doc: &Document, resources: &Dictionary, properties: &Object) -> Option<String> {
+    let properties = match properties {
+        Object::Name(name) => resources
+            .get_deref(b"Properties", doc)
+            .ok()?
+            .as_dict()
+            .ok()?
+            .get_deref(name, doc)
+            .ok()?
+            .as_dict()
+            .ok()?,
+        Object::Dictionary(dict) => dict,
+        _ => return None,
+    };
+    let value = properties.get_deref(b"ActualText", doc).ok()?;
+    // lopdf decodes PDFDocEncoding and UTF-16BE, but retains the UTF-8 BOM.
+    let bytes = value.as_str().ok()?;
+    if let Some(utf8) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        return std::str::from_utf8(utf8).ok().map(str::to_owned);
+    }
+    lopdf::decode_text_string(value).ok()
+}
+
+fn form_matrix(doc: &Document, form: &Stream) -> Option<Transform> {
+    let matrix = form.dict.get_deref(b"Matrix", doc).ok()?.as_array().ok()?;
+    let [a, b, c, d, e, f] = matrix.as_slice() else {
+        return None;
+    };
+    let number = |n: &Object| doc.dereference(n).ok()?.1.as_float().ok();
+    Some(Transform::new(
+        number(a)?,
+        number(b)?,
+        number(c)?,
+        number(d)?,
+        number(e)?,
+        number(f)?,
+    ))
+}
+
+struct Processor<'a> {
+    doc: &'a Document,
+    page_num: u32,
+    forms: Vec<&'a Stream>,
+}
+
+pub(crate) fn process_page(
+    doc: &Document,
+    content: Vec<u8>,
+    resources: &Dictionary,
+    output: &mut BoundingBoxOutput,
+    page_num: u32,
+) -> Result<(), OutputError> {
+    let gs = GraphicsState {
+        ts: TextState {
+            font: None,
+            font_size: f32::NAN,
+            character_spacing: 0.,
+            word_spacing: 0.,
+            horizontal_scaling: 1.,
+            leading: 0.,
+            rise: 0.,
+            tm: Transform2D::identity(),
+        },
+        line_width: 1.,
+        ctm: Transform2D::identity(),
+        smask: None,
+    };
+    Processor {
+        doc,
+        page_num,
+        forms: Vec::new(),
+    }
+    .process_stream(content, resources, gs, output)
 }
 
 impl<'a> Processor<'a> {
-    pub(crate) fn new() -> Processor<'a> {
-        Processor { _none: PhantomData }
-    }
-
-    pub(crate) fn process_stream(
+    fn process_stream(
         &mut self,
-        doc: &'a Document,
         content: Vec<u8>,
         resources: &'a Dictionary,
-        media_box: &MediaBox,
+        mut gs: GraphicsState<'a>,
         output: &mut BoundingBoxOutput,
-        page_num: u32,
     ) -> Result<(), OutputError> {
+        let doc = self.doc;
+        let page_num = self.page_num;
         let content = match Content::decode(&content) {
             Ok(content) => content,
             Err(e) => {
@@ -151,26 +223,11 @@ impl<'a> Processor<'a> {
             }
         };
         let mut font_table = HashMap::new();
-        let mut gs: GraphicsState = GraphicsState {
-            ts: TextState {
-                font: None,
-                font_size: std::f32::NAN,
-                character_spacing: 0.,
-                word_spacing: 0.,
-                horizontal_scaling: 100. / 100.,
-                leading: 0.,
-                rise: 0.,
-                tm: Transform2D::identity(),
-            },
-            line_width: 1.,
-            ctm: Transform2D::identity(),
-            smask: None,
-        };
         let mut gs_stack = Vec::new();
+        // A form has its own marked-content stack. An enclosing ActualText
+        // still owns all glyphs drawn by that form, including nested spans.
         let mut mc_stack = Vec::new();
         let mut tlm = Transform2D::identity();
-        let flip_ctm = Transform2D::new(1., 0., 0., -1., 0., media_box.ury - media_box.lly);
-        debug!("MediaBox {:?}", media_box);
         for operation in &content.operations {
             match operation.operator.as_ref() {
                 "BT" => {
@@ -199,7 +256,7 @@ impl<'a> Processor<'a> {
                         for e in array {
                             match e {
                                 &Object::String(ref s, _) => {
-                                    show_text(&mut gs, s, &tlm, &flip_ctm, output)?;
+                                    show_text(&mut gs, s, output)?;
                                 }
                                 &Object::Integer(i) => {
                                     let ts = &mut gs.ts;
@@ -231,7 +288,7 @@ impl<'a> Processor<'a> {
                 },
                 "Tj" => match operation.operands[0] {
                     Object::String(ref s, _) => {
-                        show_text(&mut gs, s, &tlm, &flip_ctm, output)?;
+                        show_text(&mut gs, s, output)?;
                     }
                     _ => {
                         panic!("unexpected Tj operand {:?}", operation)
@@ -315,14 +372,30 @@ impl<'a> Processor<'a> {
                     output.end_line()?;
                 }
 
-                "T*" => {
-                    let tx = 0.0;
-                    let ty = -gs.ts.leading;
-
-                    tlm = Transform2D::translation(tx, ty).then(&tlm);
+                "T*" | "'" | "\"" => {
+                    // ' is T* followed by Tj. " also sets Tw and Tc, which
+                    // remain part of the text state after showing the string.
+                    let text = match (operation.operator.as_str(), operation.operands.as_slice()) {
+                        ("T*", []) => None,
+                        ("'", [text]) => Some(text.as_str()?),
+                        ("\"", [word, character, text]) => {
+                            gs.ts.word_spacing = word.as_float()?;
+                            gs.ts.character_spacing = character.as_float()?;
+                            Some(text.as_str()?)
+                        }
+                        _ => {
+                            return Err(OutputError::Other(format!(
+                                "Invalid {} operands",
+                                operation.operator
+                            )));
+                        }
+                    };
+                    tlm = Transform2D::translation(0.0, -gs.ts.leading).then(&tlm);
                     gs.ts.tm = tlm;
-                    debug!("T* matrix {:?}", gs.ts.tm);
                     output.end_line()?;
+                    if let Some(text) = text {
+                        show_text(&mut gs, text, output)?;
+                    }
                 }
                 "q" => {
                     gs_stack.push(gs.clone());
@@ -355,27 +428,72 @@ impl<'a> Processor<'a> {
                     // Path operations - ignored (no SVG/HTML output)
                 }
                 "BMC" | "BDC" => {
-                    mc_stack.push(operation);
+                    let replacement = if !output.has_actual_text() && operation.operator == "BDC" {
+                        operation
+                            .operands
+                            .get(1)
+                            .and_then(|props| actual_text(doc, resources, props))
+                    } else {
+                        None
+                    };
+                    mc_stack.push(replacement.is_some());
+                    if let Some(text) = replacement {
+                        output.begin_actual_text(text);
+                    }
                 }
                 "EMC" => {
-                    mc_stack.pop();
+                    if mc_stack.pop() == Some(true) {
+                        output.end_actual_text()?;
+                    }
                 }
                 "Do" => {
-                    // `Do` process an entire subdocument, so we do a recursive call to `process_stream`
-                    // with the subdocument content and resources
-                    let xobject: &Dictionary = get(&doc, resources, b"XObject");
-                    let name = operation.operands[0].as_name().unwrap();
-                    let xf: &Stream = get(&doc, xobject, name);
-                    let resources = maybe_get_obj(&doc, &xf.dict, b"Resources")
-                        .and_then(|n| n.as_dict().ok())
+                    let Some(Object::Name(name)) = operation.operands.first() else {
+                        continue;
+                    };
+                    let Ok(form) = resources
+                        .get_deref(b"XObject", doc)
+                        .and_then(Object::as_dict)
+                        .and_then(|objects| objects.get_deref(name, doc))
+                        .and_then(Object::as_stream)
+                    else {
+                        continue;
+                    };
+                    if form
+                        .dict
+                        .get_deref(b"Subtype", doc)
+                        .and_then(Object::as_name)
+                        .ok()
+                        != Some(b"Form")
+                    {
+                        continue;
+                    }
+                    // Stop recursive references, but allow the same form to be
+                    // drawn repeatedly at different positions.
+                    if self.forms.len() >= 64 || self.forms.iter().any(|f| std::ptr::eq(*f, form)) {
+                        warn!("Skipping recursive or deeply nested form on page {page_num}");
+                        continue;
+                    }
+                    let mut child = gs.clone();
+                    if let Some(matrix) = form_matrix(doc, form) {
+                        child.ctm = matrix.then(&gs.ctm);
+                    }
+                    let child_resources = form
+                        .dict
+                        .get_deref(b"Resources", doc)
+                        .and_then(Object::as_dict)
                         .unwrap_or(resources);
-                    let contents = get_contents(xf);
-                    self.process_stream(&doc, contents, resources, &media_box, output, page_num)?;
+                    self.forms.push(form);
+                    self.process_stream(get_contents(form), child_resources, child, output)?;
+                    self.forms.pop();
                 }
                 _ => {
                     debug!("unknown operation {:?}", operation);
                 }
             }
+        }
+        // Do not leak an unterminated replacement into the parent stream or next page.
+        if mc_stack.contains(&true) {
+            output.end_actual_text()?;
         }
         Ok(())
     }

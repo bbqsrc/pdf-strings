@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
-use std::path::PathBuf;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
@@ -7,6 +8,8 @@ enum OutputFormat {
     Plain,
     /// Pretty formatted output preserving spatial layout
     Pretty,
+    /// Compact positioned spans for document understanding
+    Spans,
     /// Debug output showing structured data with bounding boxes
     Debug,
 }
@@ -72,6 +75,56 @@ struct Args {
     /// to this directory as `page-<N>.pgm`. macOS only.
     #[arg(long, value_name = "DIR")]
     dump_images: Option<PathBuf>,
+
+    /// Write each page to its own file in this directory instead of
+    /// stdout, named by page number (`0001.txt`, `0002.txt`, …) in the
+    /// selected format. Pages without text get an empty file.
+    #[arg(long, value_name = "DIR")]
+    split_pages: Option<PathBuf>,
+}
+
+fn render(output: &pdf_strings::TextOutput, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Plain => output.to_string(),
+        OutputFormat::Pretty => output.to_string_pretty(),
+        OutputFormat::Spans => output.to_string_spans(),
+        OutputFormat::Debug => {
+            let mut text = String::new();
+            for (line_idx, line) in output.lines().iter().enumerate() {
+                if line.is_empty() {
+                    writeln!(text, "Line {}: (empty)", line_idx).unwrap();
+                    continue;
+                }
+
+                writeln!(text, "Line {}:", line_idx).unwrap();
+                for (span_idx, span) in line.iter().enumerate() {
+                    writeln!(text, "  Span {}: {:?}", span_idx, span.text).unwrap();
+                    writeln!(text, "    BBox: {}", span.bbox).unwrap();
+                    writeln!(text, "    Font size: {:.1}", span.font_size).unwrap();
+                }
+            }
+            text
+        }
+    }
+}
+
+fn write_pages(
+    output: &pdf_strings::TextOutput,
+    format: OutputFormat,
+    dir: &Path,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let pages = output.pages();
+    let width = pages
+        .last()
+        .map(|(page, _)| page.to_string().len())
+        .unwrap_or(0)
+        .max(4);
+    for (page, page_output) in &pages {
+        let path = dir.join(format!("{page:0width$}.txt"));
+        std::fs::write(&path, render(page_output, format))?;
+    }
+    Ok(())
 }
 
 fn main() {
@@ -117,28 +170,13 @@ fn main() {
         }
     };
 
-    // Print in requested format
-    match args.format {
-        OutputFormat::Plain => {
-            print!("{}", output);
-        }
-        OutputFormat::Pretty => {
-            print!("{}", output.to_string_pretty());
-        }
-        OutputFormat::Debug => {
-            for (line_idx, line) in output.lines().iter().enumerate() {
-                if line.is_empty() {
-                    println!("Line {}: (empty)", line_idx);
-                    continue;
-                }
-
-                println!("Line {}:", line_idx);
-                for (span_idx, span) in line.iter().enumerate() {
-                    println!("  Span {}: {:?}", span_idx, span.text);
-                    println!("    BBox: {}", span.bbox);
-                    println!("    Font size: {:.1}", span.font_size);
-                }
+    match &args.split_pages {
+        Some(dir) => {
+            if let Err(e) = write_pages(&output, args.format, dir) {
+                eprintln!("Error writing pages to {:?}: {}", dir, e);
+                std::process::exit(1);
             }
         }
+        None => print!("{}", render(&output, args.format)),
     }
 }

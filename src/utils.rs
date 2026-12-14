@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use encoding_rs::UTF_16BE;
 use lopdf::{Dictionary, Document, Object, Stream};
 
-use crate::TextPage;
+use crate::{BoundingBox, TextLine};
 
 #[allow(non_upper_case_globals)]
 pub(crate) const PDFDocEncoding: &'static [u16] = &[
@@ -269,95 +269,105 @@ pub(crate) fn get_contents(contents: &Stream) -> Vec<u8> {
     }
 }
 
-pub(crate) fn detect_right_aligned_columns(lines: &TextPage) -> Vec<f32> {
-    const CLUSTER_THRESHOLD: f32 = 8.0;
-    const MIN_SPANS_FOR_COLUMN: usize = 3;
-    const MIN_LEFT_VARIATION: f32 = 50.0;
-    const MIN_COLUMN_POSITION: f32 = 200.0;
+/// Choose the closest right edge, preferring the leftmost on an exact tie.
+/// Use the same rule when building clusters and when placing text on the grid.
+pub(crate) fn nearest_column(
+    positions: impl Iterator<Item = f32>,
+    right_x: f32,
+    threshold: f32,
+) -> Option<(usize, f32)> {
+    positions
+        .enumerate()
+        .filter(|&(_, x)| (x - right_x).abs() < threshold)
+        .min_by(|&(_, a), &(_, b)| {
+            (a - right_x)
+                .abs()
+                .total_cmp(&(b - right_x).abs())
+                .then_with(|| a.total_cmp(&b))
+        })
+}
 
-    #[derive(Clone)]
-    struct SpanEdges {
-        left_x: f32,
-        right_x: f32,
-    }
+struct ColumnCluster {
+    count: usize,
+    sum_right: f32,
+    min_right: f32,
+    max_right: f32,
+    min_left: f32,
+    max_left: f32,
+}
 
-    let mut all_edges: Vec<SpanEdges> = Vec::new();
-    for line in lines {
-        for span in line {
-            all_edges.push(SpanEdges {
-                left_x: span.bbox.l,
-                right_x: span.bbox.r,
-            });
+impl ColumnCluster {
+    fn new(bbox: &BoundingBox) -> Self {
+        Self {
+            count: 1,
+            sum_right: bbox.r,
+            min_right: bbox.r,
+            max_right: bbox.r,
+            min_left: bbox.l,
+            max_left: bbox.l,
         }
     }
 
-    if all_edges.is_empty() {
-        return Vec::new();
+    fn add(&mut self, bbox: &BoundingBox) {
+        self.count += 1;
+        self.sum_right += bbox.r;
+        self.min_right = self.min_right.min(bbox.r);
+        self.max_right = self.max_right.max(bbox.r);
+        self.min_left = self.min_left.min(bbox.l);
+        self.max_left = self.max_left.max(bbox.l);
     }
 
-    let mut clusters: HashMap<usize, Vec<SpanEdges>> = HashMap::new();
-    let mut cluster_id = 0;
+    fn center(&self) -> f32 {
+        self.sum_right / self.count as f32
+    }
 
-    for edges in all_edges {
-        let mut found_cluster = None;
-        let mut min_distance = f32::MAX;
+    fn right_aligned_position(&self) -> Option<f32> {
+        const MIN_SPANS_FOR_COLUMN: usize = 3;
+        const MIN_COLUMN_POSITION: f32 = 200.0;
+        const MAX_RIGHT_VARIATION: f32 = 3.7;
+        const FAR_RIGHT_POSITION: f32 = 450.0;
+        const MIN_LEFT_VARIATION: f32 = 50.0;
+        const MIN_LEFT_VARIATION_FAR_RIGHT: f32 = 5.0;
 
-        for (id, cluster) in clusters.iter() {
-            let center = cluster.iter().map(|e| e.right_x).sum::<f32>() / cluster.len() as f32;
-            let distance = (edges.right_x - center).abs();
-
-            if distance < CLUSTER_THRESHOLD && distance < min_distance {
-                found_cluster = Some(*id);
-                min_distance = distance;
-            }
-        }
-
-        if let Some(id) = found_cluster {
-            clusters.get_mut(&id).unwrap().push(edges);
+        let center = self.center();
+        let min_variation = if center >= FAR_RIGHT_POSITION {
+            MIN_LEFT_VARIATION_FAR_RIGHT
         } else {
-            clusters.insert(cluster_id, vec![edges]);
-            cluster_id += 1;
+            MIN_LEFT_VARIATION
+        };
+        (self.count >= MIN_SPANS_FOR_COLUMN
+            && self.max_left - self.min_left >= min_variation
+            && self.max_right - self.min_right < MAX_RIGHT_VARIATION
+            && center >= MIN_COLUMN_POSITION)
+            .then_some(center)
+    }
+}
+
+/// Accumulate column statistics separately for each page, without cloning spans.
+pub(crate) fn detect_right_aligned_columns(lines: &[TextLine]) -> BTreeMap<u32, Vec<f32>> {
+    const CLUSTER_THRESHOLD: f32 = 8.0;
+    let mut pages: BTreeMap<u32, Vec<ColumnCluster>> = BTreeMap::new();
+
+    for span in lines.iter().flatten() {
+        let clusters = pages.entry(span.page_num).or_default();
+        let centers = clusters.iter().map(ColumnCluster::center);
+        if let Some((index, _)) = nearest_column(centers, span.bbox.r, CLUSTER_THRESHOLD) {
+            clusters[index].add(&span.bbox);
+        } else {
+            clusters.push(ColumnCluster::new(&span.bbox));
         }
     }
 
-    let mut right_aligned_positions = Vec::new();
-    for cluster in clusters.values() {
-        if cluster.len() >= MIN_SPANS_FOR_COLUMN {
-            let left_edges: Vec<f32> = cluster.iter().map(|e| e.left_x).collect();
-            let min_left = left_edges.iter().cloned().fold(f32::INFINITY, f32::min);
-            let max_left = left_edges.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let left_variation = max_left - min_left;
-
-            let right_edges: Vec<f32> = cluster.iter().map(|e| e.right_x).collect();
-            let min_right = right_edges.iter().cloned().fold(f32::INFINITY, f32::min);
-            let max_right = right_edges
+    pages
+        .into_iter()
+        .map(|(page, clusters)| {
+            let columns = clusters
                 .iter()
-                .cloned()
-                .fold(f32::NEG_INFINITY, f32::max);
-            let right_variation = max_right - min_right;
-
-            let avg_right_x = cluster.iter().map(|e| e.right_x).sum::<f32>() / cluster.len() as f32;
-
-            const MAX_RIGHT_VARIATION: f32 = 3.7;
-            const FAR_RIGHT_POSITION: f32 = 450.0;
-            const MIN_LEFT_VARIATION_FAR_RIGHT: f32 = 5.0;
-
-            let left_variation_threshold = if avg_right_x >= FAR_RIGHT_POSITION {
-                MIN_LEFT_VARIATION_FAR_RIGHT
-            } else {
-                MIN_LEFT_VARIATION
-            };
-
-            if left_variation >= left_variation_threshold
-                && right_variation < MAX_RIGHT_VARIATION
-                && avg_right_x >= MIN_COLUMN_POSITION
-            {
-                right_aligned_positions.push(avg_right_x);
-            }
-        }
-    }
-
-    right_aligned_positions
+                .filter_map(ColumnCluster::right_aligned_position)
+                .collect();
+            (page, columns)
+        })
+        .collect()
 }
 
 pub(crate) fn get_inherited<'a, T: FromObj<'a>>(
@@ -365,15 +375,16 @@ pub(crate) fn get_inherited<'a, T: FromObj<'a>>(
     dict: &'a Dictionary,
     key: &[u8],
 ) -> Option<T> {
-    let o: Option<T> = get(doc, dict, key);
-    if let Some(o) = o {
-        Some(o)
-    } else {
-        let parent = dict
-            .get(b"Parent")
-            .and_then(|parent| parent.as_reference())
-            .and_then(|id| doc.get_dictionary(id))
-            .ok()?;
-        get_inherited(doc, parent, key)
+    // Match lopdf's page tree depth limit. Optional entries such as /Rotate
+    // can require walking the entire parent chain, even on a malformed cycle.
+    let mut node = dict;
+    for _ in 0..=256 {
+        if let Ok(value) = node.get_deref(key, doc)
+            && let Some(value) = T::from_obj(doc, value)
+        {
+            return Some(value);
+        }
+        node = node.get_deref(b"Parent", doc).ok()?.as_dict().ok()?;
     }
+    None
 }
